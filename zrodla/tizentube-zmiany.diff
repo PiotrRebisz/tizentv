@@ -1,8 +1,8 @@
 diff --git a/mods/config.js b/mods/config.js
-index 07d9bdf..b995d45 100644
+index 07d9bdf..b1d12f2 100644
 --- a/mods/config.js
 +++ b/mods/config.js
-@@ -38,6 +38,17 @@ const defaultConfig = {
+@@ -38,6 +38,18 @@ const defaultConfig = {
    enableSuperThanksButton: false,
    enableAIAskButton: false,
    enableSpeedControlsButton: true,
@@ -13,6 +13,7 @@ index 07d9bdf..b995d45 100644
 +  ttQualityIconType: null,
 +  enableLoopButton: true,
 +  ttRepeatMode: 'off',
++  ttLoopIcons: null,
 +  enableLikeButtons: false,
 +  enableLocalUpdateNotice: true,
 +  ttUpdateAckSig: '',
@@ -20,7 +21,7 @@ index 07d9bdf..b995d45 100644
    enablePatchingVideoPlayer: true,
    enableMPButton: true,
    enableSwapMPWithPIP: false,
-@@ -71,6 +82,9 @@ const defaultConfig = {
+@@ -71,6 +83,9 @@ const defaultConfig = {
    disableEnlargingThumbnails: false,
    enableShrinkingThumbnails: false,
    hideRelatedVideosPlayer: false,
@@ -274,10 +275,10 @@ index 0000000..d1c5372
 +}, 15000);
 diff --git a/mods/features/loopVideo.js b/mods/features/loopVideo.js
 new file mode 100644
-index 0000000..9c99afb
+index 0000000..7c5cf51
 --- /dev/null
 +++ b/mods/features/loopVideo.js
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,503 @@
 +// Tryby powtarzania jak w SmartTube (przycisk "Powtarzanie" na pasku odtwarzacza).
 +// Kazde nacisniecie przelacza: wylaczone -> film -> playlista -> losowo -> wylaczone.
 +// - film: tuz przed koncem wraca na poczatek tego samego filmu,
@@ -314,6 +315,166 @@ index 0000000..9c99afb
 +
 +export function repeatLabel(mode) {
 +    return t('player.loop.button.' + (mode || getRepeatMode()));
++}
++
++// ---- Ikona przycisku zalezna od trybu ----
++// Najpierw ikony z wbudowanego "Powtarzaj" w menu z zebatka (te na pewno istnieja w YouTube TV;
++// zbierane przy otwarciu menu przez harvestLoopIcons), a do tego czasu zapasowe.
++const FALLBACK_ICONS = {
++    off: 'CHECK_BOX_OUTLINE_BLANK',
++    video: 'SEARCH_HISTORY',
++    playlist: 'SKIP_NEXT',
++    shuffle: 'SHUFFLE'
++};
++
++export function repeatIcon(mode) {
++    const m = mode || getRepeatMode();
++    const harvested = configRead('ttLoopIcons');
++    return (harvested && harvested[m]) || FALLBACK_ICONS[m];
++}
++
++function firstIconType(obj, depth) {
++    if (!obj || typeof obj !== 'object' || (depth || 0) > 12) return null;
++    if (obj.icon && typeof obj.icon.iconType === 'string') return obj.icon.iconType;
++    if (typeof obj.iconType === 'string') return obj.iconType;
++    for (const key of Object.keys(obj)) {
++        const found = firstIconType(obj[key], (depth || 0) + 1);
++        if (found) return found;
++    }
++    return null;
++}
++
++export function harvestLoopIcons(items) {
++    if (!Array.isArray(items)) return;
++    const found = {};
++    const walk = (obj, depth) => {
++        if (!obj || typeof obj !== 'object' || depth > 12) return;
++        const stateStr = Object.keys(obj).map(k => obj[k]).find(v => typeof v === 'string' && /LOOP_(STATE|TYPE)_/.test(v));
++        if (stateStr) {
++            const icon = firstIconType(obj);
++            if (icon) {
++                if (/NONE|OFF|DISABLED/.test(stateStr)) found.off = found.off || icon;
++                else if (/ONE|SINGLE|VIDEO/.test(stateStr)) found.video = found.video || icon;
++                else if (/ALL|PLAYLIST|LIST/.test(stateStr)) found.playlist = found.playlist || icon;
++            }
++        }
++        for (const key of Object.keys(obj)) walk(obj[key], depth + 1);
++    };
++    for (const item of items) {
++        if (!item || typeof item !== 'object') continue;
++        for (const key of Object.keys(item)) {
++            if (/loop/i.test(key)) walk(item[key], 0);
++        }
++    }
++    if (!Object.keys(found).length) return;
++    const old = configRead('ttLoopIcons') || {};
++    const merged = Object.assign({}, old, found);
++    if (JSON.stringify(merged) !== JSON.stringify(old)) configWrite('ttLoopIcons', merged);
++}
++
++// ---- Odswiezenie przycisku po nacisnieciu ----
++let barInst = null;
++let renders = 0;
++
++export function rememberBar(inst) {
++    barInst = inst;
++    renders++;
++}
++
++function iconVariants(type) {
++    const lower = type.toLowerCase();
++    const camel = lower.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
++    return [type, lower, lower.replace(/_/g, '-'), camel];
++}
++
++// Element, ktory ma fokus po nacisnieciu (nasz przycisk).
++function focusedButton() {
++    const list = document.querySelectorAll('.zylon-focus');
++    if (list.length) return list[list.length - 1];
++    const a = document.activeElement;
++    return a && a !== document.body ? a : null;
++}
++
++// Podmiana ikony w drzewie strony: szukamy w przycisku nazwy starej ikony (w atrybutach albo tekscie)
++// i wstawiamy nowa. Zwraca liczbe podmian i opis elementu ikony do diagnostyki.
++function swapIconInPage(oldIcon, newIcon) {
++    const root = focusedButton();
++    if (!root) return { count: 0, info: 'brak fokusu' };
++    const oldV = iconVariants(oldIcon);
++    const newV = iconVariants(newIcon);
++    let count = 0;
++    let iconInfo = '';
++    const els = [root].concat(Array.prototype.slice.call(root.getElementsByTagName('*')));
++    for (const el of els) {
++        const desc = (el.tagName || '') + ' ' + (el.getAttribute && el.getAttribute('class') || '');
++        if (!iconInfo && /icon/i.test(desc)) {
++            iconInfo = (el.outerHTML || desc).replace(/\s+/g, ' ').slice(0, 160);
++        }
++        if (el.attributes) {
++            for (let i = 0; i < el.attributes.length; i++) {
++                const attr = el.attributes[i];
++                let v = attr.value;
++                let changed = false;
++                for (let k = 0; k < oldV.length; k++) {
++                    if (v.indexOf(oldV[k]) !== -1) {
++                        v = v.split(oldV[k]).join(newV[k]);
++                        changed = true;
++                    }
++                }
++                if (changed) {
++                    try { el.setAttribute(attr.name, v); count++; } catch (e) { }
++                }
++            }
++        }
++        if (el.children && el.children.length === 0) {
++            const text = (el.textContent || '').trim();
++            const k = oldV.indexOf(text);
++            if (k !== -1) { el.textContent = newV[k]; count++; }
++        }
++    }
++    return { count, info: iconInfo || ((root.outerHTML || '').replace(/\s+/g, ' ').slice(0, 160)) };
++}
++
++function instanceMethods(inst) {
++    const names = [];
++    let o = inst;
++    for (let d = 0; o && d < 3; d++) {
++        try {
++            Object.getOwnPropertyNames(o).forEach(n => {
++                try { if (typeof inst[n] === 'function' && names.indexOf(n) === -1) names.push(n); } catch (e) { }
++            });
++        } catch (e) { }
++        o = Object.getPrototypeOf(o);
++        if (o === Object.prototype) break;
++    }
++    return names;
++}
++
++function refreshButton(prevMode, mode) {
++    const before = renders;
++    let via = null;
++    if (barInst) {
++        for (const name of ['forceUpdate', 'requestUpdate']) {
++            if (!via && typeof barInst[name] === 'function') {
++                try { barInst[name](); via = name; } catch (e) { }
++            }
++        }
++        if (!via && typeof barInst.setState === 'function') {
++            try { barInst.setState({ ttRepeatMode: mode }); via = 'setState'; } catch (e) { }
++        }
++    }
++    setTimeout(() => {
++        if (renders > before) return; // pasek przerysowany: ikona i podpis sa juz nowe
++        if (repeatIcon(prevMode) === repeatIcon(mode)) return;
++        const swap = swapIconInPage(repeatIcon(prevMode), repeatIcon(mode));
++        if (swap.count > 0) return;
++        // Ani przerysowanie, ani podmiana nie zadzialaly: pokaz, co jest na ekranie, zeby to poprawic.
++        if (window.__ttLoopDiagShown) return;
++        window.__ttLoopDiagShown = true;
++        const methods = barInst ? instanceMethods(barInst).slice(0, 25).join(',') : 'brak';
++        showToast(t('player.loop.title') + ' (diagnostyka)',
++            'proba: ' + (via || 'brak') + ' | ikona: ' + swap.info + ' | metody: ' + methods);
++    }, 400);
 +}
 +
 +function getPlayer() {
@@ -607,6 +768,7 @@ index 0000000..9c99afb
 +    }
 +    showToast(t('player.loop.title'), text);
 +    updateLabelInPage(repeatLabel(next));
++    refreshButton(mode, next);
 +}
 +
 +// Tryb zapisany w ustawieniach: po starcie aplikacji od razu pilnujemy konca filmu.
@@ -758,7 +920,7 @@ index 381fa71..b251206 100644
          if (configRead('dontCheckUpdateUntil') > currentEpoch) {
              console.info('Skipping update check until', new Date(configRead('dontCheckUpdateUntil') * 1000).toLocaleString());
 diff --git a/mods/resolveCommand.js b/mods/resolveCommand.js
-index 3d2d10d..940465c 100644
+index 3d2d10d..032ea32 100644
 --- a/mods/resolveCommand.js
 +++ b/mods/resolveCommand.js
 @@ -4,6 +4,8 @@ import modernUI, { optionShow } from './ui/settings.js';
@@ -766,11 +928,11 @@ index 3d2d10d..940465c 100644
  import { showToast, buttonItem, showModal, QrCodeRenderer, overlayPanelItemListRenderer, overlayMessageRenderer } from './ui/ytUI.js';
  import checkForUpdates from './features/updater.js';
 +import { checkLocalUpdates } from './features/localUpdateNotice.js';
-+import { toggleLoop } from './features/loopVideo.js';
++import { toggleLoop, harvestLoopIcons } from './features/loopVideo.js';
  import { t } from 'i18next';
  import { requestNextAndNavigateChannel, getFeedbackPanelTokens, sendFeedbackToken } from './utils/innerTubeCalls.js';
  import qrcode from 'qrcode-npm';
-@@ -152,7 +154,42 @@ export function patchResolveCommand() {
+@@ -152,7 +154,44 @@ export function patchResolveCommand() {
                              ])
                          );
                      }
@@ -779,6 +941,8 @@ index 3d2d10d..940465c 100644
 +                    // a jesli to przycisk na pasku otworzyl to menu, od razu przejdz do wybranej pozycji.
 +                    const ttItems = cmd.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer.actionPanel.overlayPanelRenderer.content.overlayPanelItemListRenderer.items;
 +                    const ttFound = {};
++                    // Ikony stanow wbudowanego "Powtarzaj" (dla przycisku Powtarzanie na pasku).
++                    try { harvestLoopIcons(ttItems); } catch (e) { }
 +                    for (const kind in TT_SUBMENUS) {
 +                        const found = findSubmenuItem(ttItems, TT_SUBMENUS[kind]);
 +                        ttFound[kind] = found;
@@ -813,7 +977,7 @@ index 3d2d10d..940465c 100644
                      window.isPipPlaying = false;
                      const ytlrPlayerContainer = document.querySelector('ytlr-player-container');
                      ytlrPlayerContainer.style.removeProperty('z-index');
-@@ -195,8 +232,102 @@ export function patchResolveCommand() {
+@@ -195,8 +234,102 @@ export function patchResolveCommand() {
      }
  }
  
@@ -1261,14 +1425,14 @@ index 09b760a..4422a6d 100644
  }
 \ No newline at end of file
 diff --git a/mods/ui/customUI.js b/mods/ui/customUI.js
-index baddfc9..2ae92b0 100644
+index baddfc9..36829c7 100644
 --- a/mods/ui/customUI.js
 +++ b/mods/ui/customUI.js
 @@ -3,8 +3,21 @@
  import { extractAssignedFunctions } from "../utils/ASTParser.js";
  import { configRead } from "../config.js";
  import { ButtonRenderer } from "./ytUI.js";
-+import { repeatLabel } from "../features/loopVideo.js";
++import { repeatLabel, repeatIcon, rememberBar } from "../features/loopVideo.js";
  import { t } from 'i18next';
  
 +// Kciuk w gore / w dol: po typie przycisku albo po tresci (renderer lub ikona kciuka).
@@ -1338,7 +1502,7 @@ index baddfc9..2ae92b0 100644
                  res.find(item => item.type === 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED') || res.push({
                      type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED',
                      button: {
-@@ -123,6 +152,130 @@ function applyPatches() {
+@@ -123,6 +152,131 @@ function applyPatches() {
              }
          }
  
@@ -1419,20 +1583,21 @@ index baddfc9..2ae92b0 100644
 +        }
 +
 +        // Przycisk "Powtarzanie" na pasku odtwarzacza (tryby z features/loopVideo.js, jak w SmartTube).
-+        // Pasek nie przerysowuje sie po nacisnieciu, wiec ikona jest stala, a tryb widac w podpisie
-+        // (podmienianym od razu przez loopVideo.js) i w komunikacie.
++        // Ikona i podpis zaleza od trybu. Pasek sam sie nie przerysowuje po nacisnieciu, wiec
++        // loopVideo.js wymusza przerysowanie (przez zapamietany komponent) albo podmienia ikone na ekranie.
 +        if (engagementActionButton) {
 +            const origEngagementActionButtonLoop = inst[engagementActionButton];
 +            inst[engagementActionButton] = function () {
 +                const res = origEngagementActionButtonLoop.apply(this, arguments);
 +                if (!Array.isArray(res) || !configRead('enableLoopButton')) return res;
++                rememberBar(this);
 +                const loopButton = {
 +                    type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_LOOP',
 +                    button: {
 +                        buttonRenderer: ButtonRenderer(
 +                            false,
 +                            repeatLabel(),
-+                            'SEARCH_HISTORY',
++                            repeatIcon(),
 +                            {
 +                                customAction: {
 +                                    action: 'TT_LOOP_TOGGLE'
@@ -1469,7 +1634,7 @@ index baddfc9..2ae92b0 100644
          if (!configRead('enableSuperThanksButton')) {
              const origEngagementActionButton = inst[engagementActionButton];
              inst[engagementActionButton] = function () {
-@@ -183,8 +336,22 @@ function applyPatches() {
+@@ -183,8 +337,22 @@ function applyPatches() {
  }
  
  
