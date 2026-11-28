@@ -275,10 +275,10 @@ index 0000000..d1c5372
 +}, 15000);
 diff --git a/mods/features/loopVideo.js b/mods/features/loopVideo.js
 new file mode 100644
-index 0000000..7c5cf51
+index 0000000..1de3bcd
 --- /dev/null
 +++ b/mods/features/loopVideo.js
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,525 @@
 +// Tryby powtarzania jak w SmartTube (przycisk "Powtarzanie" na pasku odtwarzacza).
 +// Kazde nacisniecie przelacza: wylaczone -> film -> playlista -> losowo -> wylaczone.
 +// - film: tuz przed koncem wraca na poczatek tego samego filmu,
@@ -450,7 +450,22 @@ index 0000000..7c5cf51
 +    return names;
 +}
 +
-+function refreshButton(prevMode, mode) {
++// Wyglad ikony przycisku z fokusem (do porownania przed i po kliknieciu).
++function iconSnapshot() {
++    const root = focusedButton();
++    if (!root) return { html: '', caption: '' };
++    let html = '';
++    const els = Array.prototype.slice.call(root.getElementsByTagName('*'));
++    for (const el of els) {
++        const desc = (el.tagName || '') + ' ' + (el.getAttribute && el.getAttribute('class') || '');
++        if (/icon/i.test(desc)) { html = el.outerHTML || ''; break; }
++    }
++    if (!html) html = root.innerHTML || '';
++    // Tekst (podpis) pomijamy: podpis podmieniamy osobno, liczy sie tylko wyglad ikony.
++    return { html: html.replace(/>[^<]*</g, '><').replace(/\s+/g, ' '), caption: (root.textContent || '').trim().slice(0, 40) };
++}
++
++function refreshButton(prevMode, mode, snapBefore) {
 +    const before = renders;
 +    let via = null;
 +    if (barInst) {
@@ -464,17 +479,23 @@ index 0000000..7c5cf51
 +        }
 +    }
 +    setTimeout(() => {
-+        if (renders > before) return; // pasek przerysowany: ikona i podpis sa juz nowe
 +        if (repeatIcon(prevMode) === repeatIcon(mode)) return;
++        const rerendered = renders > before;
++        let after = iconSnapshot();
++        if (snapBefore.html && after.html && after.html !== snapBefore.html) return; // ikona sie zmienila
++        // Ikona na ekranie bez zmian: probujemy podmienic ja bezposrednio.
 +        const swap = swapIconInPage(repeatIcon(prevMode), repeatIcon(mode));
-+        if (swap.count > 0) return;
-+        // Ani przerysowanie, ani podmiana nie zadzialaly: pokaz, co jest na ekranie, zeby to poprawic.
++        after = iconSnapshot();
++        if (swap.count > 0 && after.html !== snapBefore.html) return;
++        // Nic nie pomoglo: pokaz (raz), co jest na ekranie, zeby to poprawic.
 +        if (window.__ttLoopDiagShown) return;
 +        window.__ttLoopDiagShown = true;
-+        const methods = barInst ? instanceMethods(barInst).slice(0, 25).join(',') : 'brak';
++        const methods = barInst ? instanceMethods(barInst).slice(0, 15).join(',') : 'brak';
 +        showToast(t('player.loop.title') + ' (diagnostyka)',
-+            'proba: ' + (via || 'brak') + ' | ikona: ' + swap.info + ' | metody: ' + methods);
-+    }, 400);
++            'proba: ' + (via || 'brak') + ', rysowanie: ' + (rerendered ? 'tak' : 'nie') +
++            ', fokus: ' + (after.caption || '?') + ' | ikona: ' + (after.html || swap.info).slice(0, 180) +
++            ' | metody: ' + methods);
++    }, 600);
 +}
 +
 +function getPlayer() {
@@ -752,6 +773,7 @@ index 0000000..7c5cf51
 +
 +export function toggleLoop() {
 +    const mode = getRepeatMode();
++    const snapBefore = iconSnapshot();
 +    const next = REPEAT_MODES[(REPEAT_MODES.indexOf(mode) + 1) % REPEAT_MODES.length];
 +    configWrite('ttRepeatMode', next);
 +    diagShown = {};
@@ -768,7 +790,7 @@ index 0000000..7c5cf51
 +    }
 +    showToast(t('player.loop.title'), text);
 +    updateLabelInPage(repeatLabel(next));
-+    refreshButton(mode, next);
++    refreshButton(mode, next, snapBefore);
 +}
 +
 +// Tryb zapisany w ustawieniach: po starcie aplikacji od razu pilnujemy konca filmu.
@@ -1425,14 +1447,14 @@ index 09b760a..4422a6d 100644
  }
 \ No newline at end of file
 diff --git a/mods/ui/customUI.js b/mods/ui/customUI.js
-index baddfc9..36829c7 100644
+index baddfc9..ef79660 100644
 --- a/mods/ui/customUI.js
 +++ b/mods/ui/customUI.js
 @@ -3,8 +3,21 @@
  import { extractAssignedFunctions } from "../utils/ASTParser.js";
  import { configRead } from "../config.js";
  import { ButtonRenderer } from "./ytUI.js";
-+import { repeatLabel, repeatIcon, rememberBar } from "../features/loopVideo.js";
++import { repeatLabel, repeatIcon, rememberBar, getRepeatMode } from "../features/loopVideo.js";
  import { t } from 'i18next';
  
 +// Kciuk w gore / w dol: po typie przycisku albo po tresci (renderer lub ikona kciuka).
@@ -1502,7 +1524,7 @@ index baddfc9..36829c7 100644
                  res.find(item => item.type === 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED') || res.push({
                      type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED',
                      button: {
-@@ -123,6 +152,131 @@ function applyPatches() {
+@@ -123,6 +152,133 @@ function applyPatches() {
              }
          }
  
@@ -1591,8 +1613,10 @@ index baddfc9..36829c7 100644
 +                const res = origEngagementActionButtonLoop.apply(this, arguments);
 +                if (!Array.isArray(res) || !configRead('enableLoopButton')) return res;
 +                rememberBar(this);
++                // Osobny typ dla kazdego trybu: przycisk na ekranie trzyma ikone z chwili narysowania,
++                // wiec zmiana typu zmusza YouTube do narysowania go od nowa (z nowa ikona).
 +                const loopButton = {
-+                    type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_LOOP',
++                    type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_LOOP_' + getRepeatMode().toUpperCase(),
 +                    button: {
 +                        buttonRenderer: ButtonRenderer(
 +                            false,
@@ -1606,7 +1630,7 @@ index baddfc9..36829c7 100644
 +                        )
 +                    }
 +                };
-+                const idx = res.findIndex(item => item.type === 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_LOOP');
++                const idx = res.findIndex(item => typeof item.type === 'string' && item.type.indexOf('TRANSPORT_CONTROLS_BUTTON_TYPE_TT_LOOP') === 0);
 +                if (idx === -1) res.push(loopButton);
 +                else res[idx] = loopButton;
 +                return res;
@@ -1634,7 +1658,7 @@ index baddfc9..36829c7 100644
          if (!configRead('enableSuperThanksButton')) {
              const origEngagementActionButton = inst[engagementActionButton];
              inst[engagementActionButton] = function () {
-@@ -183,8 +337,22 @@ function applyPatches() {
+@@ -183,8 +339,22 @@ function applyPatches() {
  }
  
  
