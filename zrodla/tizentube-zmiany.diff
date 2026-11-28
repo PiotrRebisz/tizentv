@@ -1,8 +1,8 @@
 diff --git a/mods/config.js b/mods/config.js
-index 07d9bdf..80f5483 100644
+index 07d9bdf..b995d45 100644
 --- a/mods/config.js
 +++ b/mods/config.js
-@@ -38,6 +38,15 @@ const defaultConfig = {
+@@ -38,6 +38,17 @@ const defaultConfig = {
    enableSuperThanksButton: false,
    enableAIAskButton: false,
    enableSpeedControlsButton: true,
@@ -12,13 +12,15 @@ index 07d9bdf..80f5483 100644
 +  enableQualityButton: true,
 +  ttQualityIconType: null,
 +  enableLoopButton: true,
++  ttRepeatMode: 'off',
++  enableLikeButtons: false,
 +  enableLocalUpdateNotice: true,
 +  ttUpdateAckSig: '',
 +  ttUpdateRemindAt: 0,
    enablePatchingVideoPlayer: true,
    enableMPButton: true,
    enableSwapMPWithPIP: false,
-@@ -71,6 +80,9 @@ const defaultConfig = {
+@@ -71,6 +82,9 @@ const defaultConfig = {
    disableEnlargingThumbnails: false,
    enableShrinkingThumbnails: false,
    hideRelatedVideosPlayer: false,
@@ -272,27 +274,46 @@ index 0000000..d1c5372
 +}, 15000);
 diff --git a/mods/features/loopVideo.js b/mods/features/loopVideo.js
 new file mode 100644
-index 0000000..6bf5dd8
+index 0000000..9c99afb
 --- /dev/null
 +++ b/mods/features/loopVideo.js
-@@ -0,0 +1,113 @@
-+// Powtarzanie filmu (przycisk "Powtarzaj" na pasku odtwarzacza).
-+// Wlasna petla zamiast wbudowanej w YouTube (ta jest przelaczana wewnetrznie w menu i nie ma komendy):
-+// tuz przed koncem filmu przewijamy na poczatek, zanim YouTube przejdzie do nastepnego filmu.
-+// Stan trzymamy do wylaczenia albo do zamkniecia aplikacji (nie zapisujemy go w ustawieniach).
+@@ -0,0 +1,342 @@
++// Tryby powtarzania jak w SmartTube (przycisk "Powtarzanie" na pasku odtwarzacza).
++// Kazde nacisniecie przelacza: wylaczone -> film -> playlista -> losowo -> wylaczone.
++// - film: tuz przed koncem wraca na poczatek tego samego filmu,
++// - playlista: po kazdym filmie z playlisty przechodzi do nastepnego, po ostatnim wraca do pierwszego
++//   (film spoza playlisty jest powtarzany),
++// - losowo: po kazdym filmie z playlisty wlacza losowy film z tej playlisty (bez powtorzen, dopoki
++//   nie przejdzie calej); poza playlista YouTube dziala normalnie.
++// Wbudowane "Powtarzaj" z menu ma tylko wewnetrzny przelacznik bez komendy, wiec to jest wlasna logika.
++// Tryb zapisuje sie w ustawieniach (ttRepeatMode), jak w SmartTube.
 +
 +import { showToast } from '../ui/ytUI.js';
++import { configRead, configWrite } from '../config.js';
++import resolveCommand from '../resolveCommand.js';
 +import { t } from 'i18next';
 +
-+const END_MARGIN = 0.8;   // ile sekund przed koncem wracamy na poczatek
++export const REPEAT_MODES = ['off', 'video', 'playlist', 'shuffle'];
++
++const END_MARGIN = 0.8;      // ile sekund przed koncem dzialamy (zanim YouTube sam przejdzie dalej)
 +const CHECK_MS = 250;
-+const COOLDOWN_MS = 2000; // po powrocie na poczatek chwila przerwy, zeby nie zapetlic sie dwa razy
++const RESTART_COOLDOWN = 2000;
++const NAV_COOLDOWN = 6000;
 +
 +let timer = null;
-+let lastLoopAt = 0;
++let lastActionAt = 0;
++let lastNavFrom = null;
++const playlists = {};          // playlistId -> { items: [{videoId, navigationEndpoint}], loading, error, at }
++const shufflePlayed = {};      // playlistId -> { videoId: true }
++let diagShown = {};
 +
-+export function isLoopOn() {
-+    return !!window.__ttLoopVideo;
++export function getRepeatMode() {
++    const m = configRead('ttRepeatMode');
++    return REPEAT_MODES.indexOf(m) === -1 ? 'off' : m;
++}
++
++export function repeatLabel(mode) {
++    return t('player.loop.button.' + (mode || getRepeatMode()));
 +}
 +
 +function getPlayer() {
@@ -323,16 +344,116 @@ index 0000000..6bf5dd8
 +    return video.paused ? 2 : 1;
 +}
 +
-+function isLive(player) {
++function videoData(player) {
 +    try {
-+        const data = player.getVideoData && player.getVideoData();
-+        if (data && data.isLive) return true;
-+    } catch (e) { }
-+    return false;
++        return (player.getVideoData && player.getVideoData()) || {};
++    } catch (e) {
++        return {};
++    }
 +}
 +
++export function currentPlaylistId(player, videoId) {
++    try {
++        const id = player.getPlaylistId && player.getPlaylistId();
++        if (id) return id;
++    } catch (e) { }
++    const d = videoData(player);
++    if (d.list) return d.list;
++    if (d.playlistId) return d.playlistId;
++    const m = window.location.href.match(/[?&#]list=([^&#]+)/);
++    if (m) return decodeURIComponent(m[1]);
++    // Ostatnie przejscie do filmu z playlisty (zapisywane w resolveCommand.js).
++    const w = window.__ttLastWatch;
++    if (w && w.playlistId) {
++        if (w.videoId === videoId) return w.playlistId;
++        const list = playlists[w.playlistId];
++        if (list && list.items && list.items.some(it => it.videoId === videoId)) return w.playlistId;
++    }
++    return null;
++}
++
++// ---- Pobieranie zawartosci playlisty (innertube /next) ----
++
++export function collectPlaylistItems(response) {
++    const items = [];
++    const seen = {};
++    const visited = [];
++    function add(videoId, navigationEndpoint) {
++        if (!videoId || seen[videoId]) return;
++        seen[videoId] = true;
++        items.push({ videoId, navigationEndpoint: navigationEndpoint || null });
++    }
++    function walk(obj, inPlaylist, depth) {
++        if (!obj || typeof obj !== 'object' || depth > 40) return;
++        if (visited.indexOf(obj) !== -1) return;
++        visited.push(obj);
++        if (Array.isArray(obj)) {
++            for (const v of obj) walk(v, inPlaylist, depth + 1);
++            return;
++        }
++        if (obj.playlistPanelVideoRenderer) {
++            const r = obj.playlistPanelVideoRenderer;
++            add(r.videoId, r.navigationEndpoint);
++            return;
++        }
++        if (inPlaylist && obj.tileRenderer && obj.tileRenderer.contentId) {
++            const r = obj.tileRenderer;
++            if (!r.contentType || /VIDEO/.test(r.contentType)) add(r.contentId, r.onSelectCommand);
++            return;
++        }
++        for (const key of Object.keys(obj)) {
++            walk(obj[key], inPlaylist || /playlist/i.test(key), depth + 1);
++        }
++    }
++    walk(response, false, 0);
++    return items;
++}
++
++function fetchPlaylist(playlistId, videoId) {
++    const entry = playlists[playlistId] || (playlists[playlistId] = { items: [], loading: false, error: null, at: 0 });
++    if (entry.loading) return;
++    if (entry.items.length && entry.items.some(it => it.videoId === videoId)) return;
++    if (entry.error && Date.now() - entry.at < 30000) return;
++    entry.loading = true;
++    entry.at = Date.now();
++    const done = (items, error) => {
++        entry.loading = false;
++        entry.at = Date.now();
++        if (items && items.length) {
++            entry.items = items;
++            entry.error = null;
++        } else {
++            entry.error = error || 'pusta lista';
++        }
++    };
++    try {
++        const mappings = Object.values(window._yttv).find(a => a && a.mappings);
++        const client = mappings.get('KabukiInnerTubeClient');
++        const identityService = mappings.get('CurrentIdentityService');
++        const send = (identity) => {
++            const request = {
++                isPrefetch: false,
++                path: '/youtubei/v1/next',
++                payload: { videoId, playlistId, racyCheckOk: true, contentCheckOk: true },
++                clickTracking: { clickTrackingParams: null }
++            };
++            if (identity) request.identity = identity;
++            client.fetch(request).subscribe(
++                (response) => done(collectPlaylistItems(response), 'brak filmow w odpowiedzi'),
++                (err) => done(null, 'blad ' + (err && (err.message || err.status) || '?'))
++            );
++        };
++        if (identityService) identityService.get().then(send, () => send(null));
++        else send(null);
++    } catch (e) {
++        done(null, 'wyjatek ' + (e && e.message));
++    }
++}
++
++// ---- Dzialania na koncu filmu ----
++
 +function restart(player) {
-+    lastLoopAt = Date.now();
++    lastActionAt = Date.now();
 +    let ok = false;
 +    try {
 +        if (player.seekTo) {
@@ -353,18 +474,94 @@ index 0000000..6bf5dd8
 +    if (!ok) showToast(t('player.loop.title'), t('player.loop.failed'));
 +}
 +
++function playItem(item, playlistId, index, fromVideoId) {
++    lastActionAt = Date.now();
++    lastNavFrom = fromVideoId;
++    const ep = item.navigationEndpoint;
++    const cmd = ep && ep.watchEndpoint && ep.watchEndpoint.videoId
++        ? ep
++        : { watchEndpoint: { videoId: item.videoId, playlistId, index } };
++    if (cmd.watchEndpoint && !cmd.watchEndpoint.playlistId) cmd.watchEndpoint.playlistId = playlistId;
++    try {
++        resolveCommand(cmd);
++    } catch (e) {
++        showToast(t('player.loop.title'), t('player.loop.navFailed') + ' ' + (e && e.message));
++    }
++}
++
++function diag(key, text) {
++    if (diagShown[key]) return;
++    diagShown[key] = true;
++    showToast(t('player.loop.title'), text);
++}
++
++function pickShuffle(playlistId, items, currentId) {
++    const played = shufflePlayed[playlistId] || (shufflePlayed[playlistId] = {});
++    played[currentId] = true;
++    let pool = items.filter(it => !played[it.videoId]);
++    if (pool.length === 0) {
++        // Cala playlista odtworzona: losujemy od nowa (bez biezacego filmu).
++        shufflePlayed[playlistId] = { [currentId]: true };
++        pool = items.filter(it => it.videoId !== currentId);
++    }
++    if (pool.length === 0) return null;
++    return pool[Math.floor(Math.random() * pool.length)];
++}
++
 +export function checkLoop() {
-+    if (!isLoopOn() || !isWatchPage()) return;
-+    if (Date.now() - lastLoopAt < COOLDOWN_MS) return;
++    const mode = getRepeatMode();
++    if (mode === 'off' || !isWatchPage()) return;
 +    const player = getPlayer();
-+    if (!player || isLive(player)) return;
++    if (!player) return;
++    const data = videoData(player);
++    if (data.isLive) return;
++    const vid = data.video_id || data.videoId || null;
++    const pid = (mode === 'playlist' || mode === 'shuffle') ? currentPlaylistId(player, vid) : null;
++    if (pid && vid) fetchPlaylist(pid, vid);
++    if (mode === 'shuffle' && pid && vid) {
++        const played = shufflePlayed[pid] || (shufflePlayed[pid] = {});
++        played[vid] = true;
++    }
++
 +    const video = document.querySelector('video');
 +    const duration = num(() => player.getDuration(), num(() => video.duration, 0));
 +    const current = num(() => player.getCurrentTime(), num(() => video.currentTime, 0));
 +    if (duration < 2) return;
 +    const state = playerState(player);
-+    if (state === 0 || (state === 1 && duration - current <= END_MARGIN)) {
++    const nearEnd = state === 0 || (state === 1 && duration - current <= END_MARGIN);
++    if (!nearEnd) return;
++
++    if (mode === 'video' || (mode === 'playlist' && !pid)) {
++        if (Date.now() - lastActionAt < RESTART_COOLDOWN) return;
 +        restart(player);
++        return;
++    }
++    if (!pid) return; // losowo poza playlista: YouTube dziala normalnie
++
++    if (Date.now() - lastActionAt < NAV_COOLDOWN && lastNavFrom === vid) return;
++    const entry = playlists[pid];
++    if (!entry || !entry.items.length) {
++        if (entry && entry.error && !entry.loading) {
++            diag('err:' + pid, t('player.loop.playlistFailed') + ' (' + entry.error + ', ' + pid + ')');
++        }
++        return;
++    }
++    const items = entry.items;
++    const idx = items.findIndex(it => it.videoId === vid);
++    if (mode === 'playlist') {
++        const nextIndex = idx === -1 ? 0 : (idx + 1) % items.length;
++        if (items.length === 1) {
++            restart(player);
++            return;
++        }
++        playItem(items[nextIndex], pid, nextIndex, vid);
++    } else {
++        const pick = pickShuffle(pid, items, vid);
++        if (!pick) {
++            restart(player);
++            return;
++        }
++        playItem(pick, pid, items.indexOf(pick), vid);
 +    }
 +}
 +
@@ -377,17 +574,51 @@ index 0000000..6bf5dd8
 +    timer = null;
 +}
 +
-+export function toggleLoop() {
-+    window.__ttLoopVideo = !window.__ttLoopVideo;
-+    if (window.__ttLoopVideo) startWatching();
-+    else stopWatching();
-+    showToast(t('player.loop.title'), t(window.__ttLoopVideo ? 'player.loop.on' : 'player.loop.off'));
++// Pasek odtwarzacza nie przerysowuje sie po nacisnieciu przycisku, wiec podpis pod przyciskiem
++// podmieniamy bezposrednio w drzewie strony (ikona odswiezy sie przy nastepnym rysowaniu paska).
++function updateLabelInPage(newLabel) {
++    try {
++        const labels = REPEAT_MODES.map(m => repeatLabel(m));
++        const all = document.getElementsByTagName('*');
++        for (let i = 0; i < all.length; i++) {
++            const el = all[i];
++            if (el.children.length !== 0) continue;
++            const text = (el.textContent || '').trim();
++            if (text && labels.indexOf(text) !== -1 && text !== newLabel) el.textContent = newLabel;
++        }
++    } catch (e) { }
 +}
 +
-+// Zapas: gdyby film skonczyl sie miedzy sprawdzeniami, zdarzenie "ended" tez wraca na poczatek.
-+// (Zdarzenia video nie wedruja w gore, ale nasluch w fazie przechwytywania je dostaje.)
++export function toggleLoop() {
++    const mode = getRepeatMode();
++    const next = REPEAT_MODES[(REPEAT_MODES.indexOf(mode) + 1) % REPEAT_MODES.length];
++    configWrite('ttRepeatMode', next);
++    diagShown = {};
++    if (next === 'off') stopWatching();
++    else startWatching();
++
++    let text = t('player.loop.mode.' + next);
++    if (next === 'playlist' || next === 'shuffle') {
++        const player = getPlayer();
++        const vid = player ? (videoData(player).video_id || null) : null;
++        const pid = player && isWatchPage() ? currentPlaylistId(player, vid) : null;
++        if (pid && vid) fetchPlaylist(pid, vid);
++        if (!pid && isWatchPage()) text += ' ' + t(next === 'playlist' ? 'player.loop.noPlaylistRepeat' : 'player.loop.noPlaylistShuffle');
++    }
++    showToast(t('player.loop.title'), text);
++    updateLabelInPage(repeatLabel(next));
++}
++
++// Tryb zapisany w ustawieniach: po starcie aplikacji od razu pilnujemy konca filmu.
++setTimeout(() => {
++    try {
++        if (getRepeatMode() !== 'off') startWatching();
++    } catch (e) { }
++}, 1000);
++
++// Zapas: gdyby film skonczyl sie miedzy sprawdzeniami, zdarzenie "ended" tez uruchamia sprawdzenie.
 +document.addEventListener('ended', () => {
-+    if (isLoopOn()) checkLoop();
++    if (getRepeatMode() !== 'off') checkLoop();
 +}, true);
 diff --git a/mods/features/pauseOnFirstOk.js b/mods/features/pauseOnFirstOk.js
 new file mode 100644
@@ -527,7 +758,7 @@ index 381fa71..b251206 100644
          if (configRead('dontCheckUpdateUntil') > currentEpoch) {
              console.info('Skipping update check until', new Date(configRead('dontCheckUpdateUntil') * 1000).toLocaleString());
 diff --git a/mods/resolveCommand.js b/mods/resolveCommand.js
-index 3d2d10d..455346e 100644
+index 3d2d10d..940465c 100644
 --- a/mods/resolveCommand.js
 +++ b/mods/resolveCommand.js
 @@ -4,6 +4,8 @@ import modernUI, { optionShow } from './ui/settings.js';
@@ -539,7 +770,7 @@ index 3d2d10d..455346e 100644
  import { t } from 'i18next';
  import { requestNextAndNavigateChannel, getFeedbackPanelTokens, sendFeedbackToken } from './utils/innerTubeCalls.js';
  import qrcode from 'qrcode-npm';
-@@ -152,6 +154,39 @@ export function patchResolveCommand() {
+@@ -152,7 +154,42 @@ export function patchResolveCommand() {
                              ])
                          );
                      }
@@ -577,9 +808,12 @@ index 3d2d10d..455346e 100644
 +                        return true;
 +                    }
                  } else if (cmd?.watchEndpoint?.videoId) {
++                    // Dla trybow powtarzania (features/loopVideo.js): z jakiej playlisty jest film.
++                    window.__ttLastWatch = { videoId: cmd.watchEndpoint.videoId, playlistId: cmd.watchEndpoint.playlistId || null, at: Date.now() };
                      window.isPipPlaying = false;
                      const ytlrPlayerContainer = document.querySelector('ytlr-player-container');
-@@ -195,8 +230,102 @@ export function patchResolveCommand() {
+                     ytlrPlayerContainer.style.removeProperty('z-index');
+@@ -195,8 +232,102 @@ export function patchResolveCommand() {
      }
  }
  
@@ -683,10 +917,10 @@ index 3d2d10d..455346e 100644
              modernUI(true, parameters);
              break;
 diff --git a/mods/translations/resources/en.json b/mods/translations/resources/en.json
-index 741901a..0dd781a 100644
+index 741901a..5c1c743 100644
 --- a/mods/translations/resources/en.json
 +++ b/mods/translations/resources/en.json
-@@ -87,6 +87,10 @@
+@@ -87,6 +87,11 @@
                              "showSuperThxBtn": "Show Super Thanks Button",
                              "showAIAskBtn": "Show Ask Button",
                              "showSpeedCtrlBtn": "Show Speed Controls Button",
@@ -694,10 +928,11 @@ index 741901a..0dd781a 100644
 +                            "showAudioBtn": "Show Audio Button",
 +                            "showQualityBtn": "Show Quality Button",
 +                            "showLoopBtn": "Show Repeat Button",
++                            "showLikeBtns": "Show Like and Dislike Buttons",
                              "addMPBtn": "Show Mini Player Button",
                              "swapMPWithPIP": "Swap Mini Player Button with PiP Button"
                          }
-@@ -110,7 +114,10 @@
+@@ -110,7 +115,10 @@
                      },
                      "codecAny": "Any",
                      "qualityAuto": "Auto",
@@ -709,7 +944,7 @@ index 741901a..0dd781a 100644
                  }
              },
              "time": {
-@@ -295,6 +302,28 @@
+@@ -295,6 +303,40 @@
              "qrCodeScanMessage": "Scan the QR code below to share this video."
          },
          "screenOff": "Turn off screen",
@@ -725,11 +960,23 @@ index 741901a..0dd781a 100644
 +        },
 +        "loop": {
 +            "title": "Repeat",
-+            "buttonOff": "Repeat: off",
-+            "buttonOn": "Repeat: on",
-+            "on": "Repeat is on. The video will start again from the beginning.",
-+            "off": "Repeat is off.",
-+            "failed": "Could not go back to the beginning of the video."
++            "button": {
++                "off": "Repeat: off",
++                "video": "Repeat: video",
++                "playlist": "Repeat: playlist",
++                "shuffle": "Repeat: shuffle"
++            },
++            "mode": {
++                "off": "Off. YouTube plays as usual.",
++                "video": "Repeat this video.",
++                "playlist": "Repeat the playlist: after the last video, back to the first.",
++                "shuffle": "Shuffle the playlist."
++            },
++            "noPlaylistRepeat": "This video is not from a playlist, so it will repeat.",
++            "noPlaylistShuffle": "This video is not from a playlist; shuffle works in playlists.",
++            "failed": "Could not go back to the beginning of the video.",
++            "navFailed": "Could not open the next video:",
++            "playlistFailed": "Could not load the playlist"
 +        },
 +        "submenu": {
 +            "notFound": "Item not found in the settings menu.",
@@ -738,7 +985,7 @@ index 741901a..0dd781a 100644
          "chapters": {
              "title": "Chapters",
              "enterNudge": "To view chapters, press the up arrow button",
-@@ -328,5 +357,38 @@
+@@ -328,5 +370,38 @@
              "title": "Sidebar Contents Updated",
              "subtitle": "The sidebar contents have been updated."
          }
@@ -780,7 +1027,7 @@ index 741901a..0dd781a 100644
 +}
 \ No newline at end of file
 diff --git a/mods/translations/resources/pl.json b/mods/translations/resources/pl.json
-index 09b760a..e270ee9 100644
+index 09b760a..4422a6d 100644
 --- a/mods/translations/resources/pl.json
 +++ b/mods/translations/resources/pl.json
 @@ -69,7 +69,7 @@
@@ -792,7 +1039,7 @@ index 09b760a..e270ee9 100644
                  }
              },
              "videoPlayer": {
-@@ -84,6 +84,10 @@
+@@ -84,6 +84,11 @@
                              "showSuperThxBtn": "Pokaż przycisk Super Podziękowania",
                              "showAIAskBtn": "Pokaż przycisk Zapytaj",
                              "showSpeedCtrlBtn": "Pokaż przycisk kontroli prędkości",
@@ -800,10 +1047,11 @@ index 09b760a..e270ee9 100644
 +                            "showAudioBtn": "Pokaż przycisk dźwięku",
 +                            "showQualityBtn": "Pokaż przycisk jakości",
 +                            "showLoopBtn": "Pokaż przycisk powtarzania",
++                            "showLikeBtns": "Pokaż kciuki w górę i w dół",
                              "addMPBtn": "Pokaż przycisk miniodtwarzacza",
                              "swapMPWithPIP": "Zamień miniodtwarzacz na PiP"
                          }
-@@ -107,7 +111,10 @@
+@@ -107,7 +112,10 @@
                      },
                      "codecAny": "Dowolny",
                      "qualityAuto": "Automatyczna",
@@ -815,7 +1063,7 @@ index 09b760a..e270ee9 100644
                  }
              },
              "time": {
-@@ -178,24 +185,24 @@
+@@ -178,24 +186,24 @@
                              "enableClock": "Włącz zegar",
                              "isClock12HourFormat": "Format 12-godzinny",
                              "clockShowSeconds": "Pokaż sekundy",
@@ -851,7 +1099,7 @@ index 09b760a..e270ee9 100644
                      }
                  }
              },
-@@ -225,8 +232,8 @@
+@@ -225,8 +233,8 @@
                      "subtitle": "Używasz już najnowszej wersji ({{version}}) TizenTube Cobalt."
                  },
                  "checkFailed": {
@@ -862,7 +1110,7 @@ index 09b760a..e270ee9 100644
                  },
                  "downloading": {
                      "title": "Aktualizacja TizenTube",
-@@ -259,8 +266,8 @@
+@@ -259,8 +267,8 @@
      "sponsorblock": {
          "segments": {
              "sponsor": "segment sponsorowany",
@@ -873,7 +1121,7 @@ index 09b760a..e270ee9 100644
              "interaction": "przypomnienie o interakcji",
              "selfpromo": "autopromocja",
              "preview": "podsumowanie lub zapowiedź",
-@@ -287,46 +294,101 @@
+@@ -287,46 +295,113 @@
          "next": "Następny",
          "withTizenTube": "Za pomocą TizenTube",
          "share": {
@@ -896,12 +1144,24 @@ index 09b760a..e270ee9 100644
 +            "unavailable": "Ustawienia jakości są niedostępne dla tego filmu."
 +        },
 +        "loop": {
-+            "title": "Powtarzaj",
-+            "buttonOff": "Powtarzaj: wyłączone",
-+            "buttonOn": "Powtarzaj: włączone",
-+            "on": "Powtarzanie włączone. Film zacznie się od początku.",
-+            "off": "Powtarzanie wyłączone.",
-+            "failed": "Nie udało się wrócić na początek filmu."
++            "title": "Powtarzanie",
++            "button": {
++                "off": "Powtarzanie: wyłączone",
++                "video": "Powtarzanie: film",
++                "playlist": "Powtarzanie: playlista",
++                "shuffle": "Powtarzanie: losowo"
++            },
++            "mode": {
++                "off": "Wyłączone. YouTube odtwarza normalnie.",
++                "video": "Powtarzaj ten film.",
++                "playlist": "Powtarzaj playlistę: po ostatnim filmie wraca do pierwszego.",
++                "shuffle": "Losowe odtwarzanie z playlisty."
++            },
++            "noPlaylistRepeat": "Ten film nie jest z playlisty, więc będzie powtarzany.",
++            "noPlaylistShuffle": "Ten film nie jest z playlisty; losowanie działa w playliście.",
++            "failed": "Nie udało się wrócić na początek filmu.",
++            "navFailed": "Nie udało się włączyć następnego filmu:",
++            "playlistFailed": "Nie udało się pobrać playlisty"
 +        },
 +        "submenu": {
 +            "notFound": "Nie znaleziono tej pozycji w menu ustawień.",
@@ -1001,18 +1261,32 @@ index 09b760a..e270ee9 100644
  }
 \ No newline at end of file
 diff --git a/mods/ui/customUI.js b/mods/ui/customUI.js
-index baddfc9..ee7a025 100644
+index baddfc9..2ae92b0 100644
 --- a/mods/ui/customUI.js
 +++ b/mods/ui/customUI.js
-@@ -3,6 +3,7 @@
+@@ -3,8 +3,21 @@
  import { extractAssignedFunctions } from "../utils/ASTParser.js";
  import { configRead } from "../config.js";
  import { ButtonRenderer } from "./ytUI.js";
-+import { isLoopOn } from "../features/loopVideo.js";
++import { repeatLabel } from "../features/loopVideo.js";
  import { t } from 'i18next';
  
++// Kciuk w gore / w dol: po typie przycisku albo po tresci (renderer lub ikona kciuka).
++export function isLikeItem(item) {
++    if (!item || typeof item !== 'object') return false;
++    const type = String(item.type || '');
++    if (/TT_/.test(type)) return false;
++    if (/(^|_)(DIS)?LIKE(_|$)/.test(type)) return true;
++    let s = '';
++    try { s = JSON.stringify(item.button || item); } catch (e) { return false; }
++    if (/"(likeButtonRenderer|dislikeButtonRenderer|likeButtonViewModel|dislikeButtonViewModel|segmentedLikeDislikeButtonViewModel|segmentedLikeDislikeButtonRenderer)"/.test(s)) return true;
++    return /"iconType":"(LIKE|DISLIKE|THUMB_UP|THUMB_DOWN)[A-Z_]*"/.test(s);
++}
++
  function applyPatches() {
-@@ -67,15 +68,27 @@ function applyPatches() {
+     if (!window._yttv) return setTimeout(applyPatches, 250);
+     if (!document.querySelector('video')) return setTimeout(applyPatches, 250);
+@@ -67,15 +80,27 @@ function applyPatches() {
  
          if (!settingActionGroup) return inst;
  
@@ -1048,7 +1322,7 @@ index baddfc9..ee7a025 100644
  
          const previousButtonName = functions.find(func => {
              if (func.rhs.includes('skipNextButton')) {
-@@ -99,10 +112,14 @@ function applyPatches() {
+@@ -99,10 +124,14 @@ function applyPatches() {
  
          const engagementActionButton = functions.find(func => func.rhs.includes('props.data.engagementActions')).left.split('.')[1];
  
@@ -1064,7 +1338,7 @@ index baddfc9..ee7a025 100644
                  res.find(item => item.type === 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED') || res.push({
                      type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED',
                      button: {
-@@ -123,6 +140,112 @@ function applyPatches() {
+@@ -123,6 +152,130 @@ function applyPatches() {
              }
          }
  
@@ -1144,21 +1418,21 @@ index baddfc9..ee7a025 100644
 +            }
 +        }
 +
-+        // Przycisk "Powtarzaj" na pasku odtwarzacza (wlasna petla z features/loopVideo.js).
-+        // Ikona pokazuje stan: zaznaczone pole = powtarzanie wlaczone.
++        // Przycisk "Powtarzanie" na pasku odtwarzacza (tryby z features/loopVideo.js, jak w SmartTube).
++        // Pasek nie przerysowuje sie po nacisnieciu, wiec ikona jest stala, a tryb widac w podpisie
++        // (podmienianym od razu przez loopVideo.js) i w komunikacie.
 +        if (engagementActionButton) {
 +            const origEngagementActionButtonLoop = inst[engagementActionButton];
 +            inst[engagementActionButton] = function () {
 +                const res = origEngagementActionButtonLoop.apply(this, arguments);
 +                if (!Array.isArray(res) || !configRead('enableLoopButton')) return res;
-+                const loopOn = isLoopOn();
 +                const loopButton = {
 +                    type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_LOOP',
 +                    button: {
 +                        buttonRenderer: ButtonRenderer(
 +                            false,
-+                            t(loopOn ? 'player.loop.buttonOn' : 'player.loop.buttonOff'),
-+                            loopOn ? 'CHECK_BOX' : 'CHECK_BOX_OUTLINE_BLANK',
++                            repeatLabel(),
++                            'SEARCH_HISTORY',
 +                            {
 +                                customAction: {
 +                                    action: 'TT_LOOP_TOGGLE'
@@ -1174,10 +1448,28 @@ index baddfc9..ee7a025 100644
 +            }
 +        }
 +
++        // Bez kciukow w gore i w dol (wiecej miejsca na pozostale przyciski).
++        if (engagementActionButton) {
++            const origEngagementActionButtonLikes = inst[engagementActionButton];
++            inst[engagementActionButton] = function () {
++                const res = origEngagementActionButtonLikes.apply(this, arguments);
++                if (!Array.isArray(res) || configRead('enableLikeButtons')) return res;
++                return res.filter(item => !isLikeItem(item));
++            }
++        }
++        if (settingActionGroup) {
++            const origSettingActionGroupLikes = inst[settingActionGroup];
++            inst[settingActionGroup] = function () {
++                const res = origSettingActionGroupLikes.apply(this, arguments);
++                if (!Array.isArray(res) || configRead('enableLikeButtons')) return res;
++                return res.filter(item => !isLikeItem(item));
++            }
++        }
++
          if (!configRead('enableSuperThanksButton')) {
              const origEngagementActionButton = inst[engagementActionButton];
              inst[engagementActionButton] = function () {
-@@ -183,8 +306,22 @@ function applyPatches() {
+@@ -183,8 +336,22 @@ function applyPatches() {
  }
  
  
@@ -1204,7 +1496,7 @@ index baddfc9..ee7a025 100644
  }
 \ No newline at end of file
 diff --git a/mods/ui/settings.js b/mods/ui/settings.js
-index 34c07a4..4500742 100644
+index 34c07a4..8b835b5 100644
 --- a/mods/ui/settings.js
 +++ b/mods/ui/settings.js
 @@ -1,4 +1,5 @@
@@ -1213,7 +1505,7 @@ index 34c07a4..4500742 100644
  import { showModal, buttonItem, overlayPanelItemListRenderer, scrollPaneRenderer, overlayMessageRenderer, QrCodeRenderer } from './ytUI.js';
  import qrcode from 'qrcode-npm';
  import { t } from 'i18next';
-@@ -367,6 +368,26 @@ export default function modernUI(update, parameters) {
+@@ -367,6 +368,31 @@ export default function modernUI(update, parameters) {
                              icon: 'SLOW_MOTION_VIDEO',
                              value: 'enableSpeedControlsButton'
                          },
@@ -1237,10 +1529,15 @@ index 34c07a4..4500742 100644
 +                            icon: 'CHECK_BOX',
 +                            value: 'enableLoopButton'
 +                        },
++                        {
++                            name: t('settings.options.videoPlayer.options.patching.options.showLikeBtns'),
++                            icon: 'CHECK_BOX',
++                            value: 'enableLikeButtons'
++                        },
                          {
                              name: t('settings.options.videoPlayer.options.patching.options.addMPBtn'),
                              icon: 'CLEAR_COOKIES',
-@@ -420,6 +441,21 @@ export default function modernUI(update, parameters) {
+@@ -420,6 +446,21 @@ export default function modernUI(update, parameters) {
                      icon: 'VISIBILITY_OFF',
                      value: 'hideRelatedVideosPlayer'
                  },
@@ -1262,7 +1559,7 @@ index 34c07a4..4500742 100644
                  {
                      name: t('settings.options.videoPlayer.options.preferredVideoCodec.title'),
                      icon: 'VIDEO_QUALITY',
-@@ -766,7 +802,7 @@ export default function modernUI(update, parameters) {
+@@ -766,7 +807,7 @@ export default function modernUI(update, parameters) {
                  }
              ]
          },
@@ -1271,7 +1568,7 @@ index 34c07a4..4500742 100644
              {
                  name: t('settings.options.updater.title'),
                  icon: 'SYSTEM_UPDATE',
-@@ -794,7 +830,34 @@ export default function modernUI(update, parameters) {
+@@ -794,7 +835,34 @@ export default function modernUI(update, parameters) {
                          value: 'enableUpdater'
                      }
                  ]
