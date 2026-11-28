@@ -275,10 +275,10 @@ index 0000000..d1c5372
 +}, 15000);
 diff --git a/mods/features/loopVideo.js b/mods/features/loopVideo.js
 new file mode 100644
-index 0000000..60577ad
+index 0000000..38a6e6a
 --- /dev/null
 +++ b/mods/features/loopVideo.js
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,556 @@
 +// Tryby powtarzania jak w SmartTube (przycisk "Powtarzanie" na pasku odtwarzacza).
 +// Kazde nacisniecie przelacza: wylaczone -> film -> playlista -> losowo -> wylaczone.
 +// - film: tuz przed koncem wraca na poczatek tego samego filmu,
@@ -813,15 +813,13 @@ index 0000000..60577ad
 +    if (next === 'off') stopWatching();
 +    else startWatching();
 +
-+    let text = t('player.loop.mode.' + next);
++    // Bez komunikatu na gorze (prosba Piotra): tryb widac po ikonie i podpisie przycisku.
 +    if (next === 'playlist' || next === 'shuffle') {
 +        const player = getPlayer();
 +        const vid = player ? (videoData(player).video_id || null) : null;
 +        const pid = player && isWatchPage() ? currentPlaylistId(player, vid) : null;
 +        if (pid && vid) fetchPlaylist(pid, vid);
-+        if (!pid && isWatchPage()) text += ' ' + t(next === 'playlist' ? 'player.loop.noPlaylistRepeat' : 'player.loop.noPlaylistShuffle');
 +    }
-+    showToast(t('player.loop.title'), text);
 +    updateLabelInPage(repeatLabel(next));
 +    refreshButton(mode, next, snapBefore);
 +}
