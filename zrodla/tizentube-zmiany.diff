@@ -275,10 +275,10 @@ index 0000000..d1c5372
 +}, 15000);
 diff --git a/mods/features/loopVideo.js b/mods/features/loopVideo.js
 new file mode 100644
-index 0000000..1de3bcd
+index 0000000..60577ad
 --- /dev/null
 +++ b/mods/features/loopVideo.js
-@@ -0,0 +1,525 @@
+@@ -0,0 +1,558 @@
 +// Tryby powtarzania jak w SmartTube (przycisk "Powtarzanie" na pasku odtwarzacza).
 +// Kazde nacisniecie przelacza: wylaczone -> film -> playlista -> losowo -> wylaczone.
 +// - film: tuz przed koncem wraca na poczatek tego samego filmu,
@@ -462,9 +462,28 @@ index 0000000..1de3bcd
 +    }
 +    if (!html) html = root.innerHTML || '';
 +    // Tekst (podpis) pomijamy: podpis podmieniamy osobno, liczy sie tylko wyglad ikony.
-+    return { html: html.replace(/>[^<]*</g, '><').replace(/\s+/g, ' '), caption: (root.textContent || '').trim().slice(0, 40) };
++    return { html: html.replace(/>[^<]*</g, '><').replace(/\s+/g, ' '), caption: (root.textContent || '').trim().slice(0, 80) };
 +}
 +
++// Sztuczne nacisniecie klawisza (jak OK w autoPlayAfterSeek.js); znacznik __ttSynthetic sprawia,
++// ze nasze inne funkcje (przewijanie, pauza jednym OK, wylaczony ekran) je pomijaja.
++function pressKey(keyCode, key) {
++    const target = document.activeElement || document.body;
++    for (const type of ['keydown', 'keyup']) {
++        const evt = new KeyboardEvent(type, { key, code: key, keyCode, which: keyCode, bubbles: true, cancelable: true });
++        try {
++            if (evt.keyCode !== keyCode) {
++                Object.defineProperty(evt, 'keyCode', { get: () => keyCode });
++                Object.defineProperty(evt, 'which', { get: () => keyCode });
++            }
++        } catch (e) { }
++        evt.__ttSynthetic = true;
++        target.dispatchEvent(evt);
++    }
++}
++
++// Przycisk z fokusem nie jest przerysowywany: nowa ikona pojawia sie dopiero, gdy fokus z niego zejdzie
++// (sprawdzone na TV 28.11.2026). Dlatego po kliknieciu przesuwamy fokus w lewo i z powrotem w prawo.
 +function refreshButton(prevMode, mode, snapBefore) {
 +    const before = renders;
 +    let via = null;
@@ -478,14 +497,18 @@ index 0000000..1de3bcd
 +            try { barInst.setState({ ttRepeatMode: mode }); via = 'setState'; } catch (e) { }
 +        }
 +    }
-+    setTimeout(() => {
-+        if (repeatIcon(prevMode) === repeatIcon(mode)) return;
++    if (repeatIcon(prevMode) === repeatIcon(mode)) return;
++    const changed = () => {
++        const now = iconSnapshot();
++        return !!(snapBefore.html && now.html && now.html !== snapBefore.html);
++    };
++    let nudged = false;
++    const check = () => {
++        if (changed()) return; // ikona sie zmienila
 +        const rerendered = renders > before;
-+        let after = iconSnapshot();
-+        if (snapBefore.html && after.html && after.html !== snapBefore.html) return; // ikona sie zmienila
 +        // Ikona na ekranie bez zmian: probujemy podmienic ja bezposrednio.
 +        const swap = swapIconInPage(repeatIcon(prevMode), repeatIcon(mode));
-+        after = iconSnapshot();
++        const after = iconSnapshot();
 +        if (swap.count > 0 && after.html !== snapBefore.html) return;
 +        // Nic nie pomoglo: pokaz (raz), co jest na ekranie, zeby to poprawic.
 +        if (window.__ttLoopDiagShown) return;
@@ -493,9 +516,19 @@ index 0000000..1de3bcd
 +        const methods = barInst ? instanceMethods(barInst).slice(0, 15).join(',') : 'brak';
 +        showToast(t('player.loop.title') + ' (diagnostyka)',
 +            'proba: ' + (via || 'brak') + ', rysowanie: ' + (rerendered ? 'tak' : 'nie') +
++            ', fokus w bok: ' + (nudged ? 'tak' : 'nie') +
 +            ', fokus: ' + (after.caption || '?') + ' | ikona: ' + (after.html || swap.info).slice(0, 180) +
 +            ' | metody: ' + methods);
-+    }, 600);
++    };
++    setTimeout(() => {
++        if (changed()) return;
++        nudged = true;
++        pressKey(37, 'ArrowLeft');
++        setTimeout(() => {
++            pressKey(39, 'ArrowRight');
++            setTimeout(check, 350);
++        }, 150);
++    }, 120);
 +}
 +
 +function getPlayer() {
