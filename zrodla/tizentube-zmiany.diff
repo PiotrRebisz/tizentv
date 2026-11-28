@@ -1,8 +1,8 @@
 diff --git a/mods/config.js b/mods/config.js
-index 07d9bdf..557607c 100644
+index 07d9bdf..80f5483 100644
 --- a/mods/config.js
 +++ b/mods/config.js
-@@ -38,6 +38,14 @@ const defaultConfig = {
+@@ -38,6 +38,15 @@ const defaultConfig = {
    enableSuperThanksButton: false,
    enableAIAskButton: false,
    enableSpeedControlsButton: true,
@@ -11,13 +11,14 @@ index 07d9bdf..557607c 100644
 +  ttAudioIconType: null,
 +  enableQualityButton: true,
 +  ttQualityIconType: null,
++  enableLoopButton: true,
 +  enableLocalUpdateNotice: true,
 +  ttUpdateAckSig: '',
 +  ttUpdateRemindAt: 0,
    enablePatchingVideoPlayer: true,
    enableMPButton: true,
    enableSwapMPWithPIP: false,
-@@ -71,6 +79,9 @@ const defaultConfig = {
+@@ -71,6 +80,9 @@ const defaultConfig = {
    disableEnlargingThumbnails: false,
    enableShrinkingThumbnails: false,
    hideRelatedVideosPlayer: false,
@@ -269,6 +270,125 @@ index 0000000..d1c5372
 +        checkLocalUpdates(false).catch(() => { });
 +    } catch (e) { }
 +}, 15000);
+diff --git a/mods/features/loopVideo.js b/mods/features/loopVideo.js
+new file mode 100644
+index 0000000..6bf5dd8
+--- /dev/null
++++ b/mods/features/loopVideo.js
+@@ -0,0 +1,113 @@
++// Powtarzanie filmu (przycisk "Powtarzaj" na pasku odtwarzacza).
++// Wlasna petla zamiast wbudowanej w YouTube (ta jest przelaczana wewnetrznie w menu i nie ma komendy):
++// tuz przed koncem filmu przewijamy na poczatek, zanim YouTube przejdzie do nastepnego filmu.
++// Stan trzymamy do wylaczenia albo do zamkniecia aplikacji (nie zapisujemy go w ustawieniach).
++
++import { showToast } from '../ui/ytUI.js';
++import { t } from 'i18next';
++
++const END_MARGIN = 0.8;   // ile sekund przed koncem wracamy na poczatek
++const CHECK_MS = 250;
++const COOLDOWN_MS = 2000; // po powrocie na poczatek chwila przerwy, zeby nie zapetlic sie dwa razy
++
++let timer = null;
++let lastLoopAt = 0;
++
++export function isLoopOn() {
++    return !!window.__ttLoopVideo;
++}
++
++function getPlayer() {
++    return document.querySelector('.html5-video-player');
++}
++
++function isWatchPage() {
++    return window.location.href.indexOf('watch') !== -1;
++}
++
++function num(fn, fallback) {
++    try {
++        const v = fn();
++        return typeof v === 'number' && isFinite(v) ? v : fallback;
++    } catch (e) {
++        return fallback;
++    }
++}
++
++function playerState(player) {
++    // 1 = gra, 2 = pauza, 0 = koniec
++    try {
++        if (player.getPlayerState) return player.getPlayerState();
++    } catch (e) { }
++    const video = document.querySelector('video');
++    if (!video) return -1;
++    if (video.ended) return 0;
++    return video.paused ? 2 : 1;
++}
++
++function isLive(player) {
++    try {
++        const data = player.getVideoData && player.getVideoData();
++        if (data && data.isLive) return true;
++    } catch (e) { }
++    return false;
++}
++
++function restart(player) {
++    lastLoopAt = Date.now();
++    let ok = false;
++    try {
++        if (player.seekTo) {
++            player.seekTo(0, true);
++            ok = true;
++        }
++    } catch (e) { }
++    if (!ok) {
++        try {
++            document.querySelector('video').currentTime = 0;
++            ok = true;
++        } catch (e) { }
++    }
++    try {
++        if (player.playVideo) player.playVideo();
++        else document.querySelector('video').play();
++    } catch (e) { }
++    if (!ok) showToast(t('player.loop.title'), t('player.loop.failed'));
++}
++
++export function checkLoop() {
++    if (!isLoopOn() || !isWatchPage()) return;
++    if (Date.now() - lastLoopAt < COOLDOWN_MS) return;
++    const player = getPlayer();
++    if (!player || isLive(player)) return;
++    const video = document.querySelector('video');
++    const duration = num(() => player.getDuration(), num(() => video.duration, 0));
++    const current = num(() => player.getCurrentTime(), num(() => video.currentTime, 0));
++    if (duration < 2) return;
++    const state = playerState(player);
++    if (state === 0 || (state === 1 && duration - current <= END_MARGIN)) {
++        restart(player);
++    }
++}
++
++function startWatching() {
++    if (!timer) timer = setInterval(checkLoop, CHECK_MS);
++}
++
++function stopWatching() {
++    if (timer) clearInterval(timer);
++    timer = null;
++}
++
++export function toggleLoop() {
++    window.__ttLoopVideo = !window.__ttLoopVideo;
++    if (window.__ttLoopVideo) startWatching();
++    else stopWatching();
++    showToast(t('player.loop.title'), t(window.__ttLoopVideo ? 'player.loop.on' : 'player.loop.off'));
++}
++
++// Zapas: gdyby film skonczyl sie miedzy sprawdzeniami, zdarzenie "ended" tez wraca na poczatek.
++// (Zdarzenia video nie wedruja w gore, ale nasluch w fazie przechwytywania je dostaje.)
++document.addEventListener('ended', () => {
++    if (isLoopOn()) checkLoop();
++}, true);
 diff --git a/mods/features/pauseOnFirstOk.js b/mods/features/pauseOnFirstOk.js
 new file mode 100644
 index 0000000..37ffb6e
@@ -407,18 +527,19 @@ index 381fa71..b251206 100644
          if (configRead('dontCheckUpdateUntil') > currentEpoch) {
              console.info('Skipping update check until', new Date(configRead('dontCheckUpdateUntil') * 1000).toLocaleString());
 diff --git a/mods/resolveCommand.js b/mods/resolveCommand.js
-index 3d2d10d..ddd9818 100644
+index 3d2d10d..455346e 100644
 --- a/mods/resolveCommand.js
 +++ b/mods/resolveCommand.js
-@@ -4,6 +4,7 @@ import modernUI, { optionShow } from './ui/settings.js';
+@@ -4,6 +4,8 @@ import modernUI, { optionShow } from './ui/settings.js';
  import { speedSettings } from './ui/speedUI.js';
  import { showToast, buttonItem, showModal, QrCodeRenderer, overlayPanelItemListRenderer, overlayMessageRenderer } from './ui/ytUI.js';
  import checkForUpdates from './features/updater.js';
 +import { checkLocalUpdates } from './features/localUpdateNotice.js';
++import { toggleLoop } from './features/loopVideo.js';
  import { t } from 'i18next';
  import { requestNextAndNavigateChannel, getFeedbackPanelTokens, sendFeedbackToken } from './utils/innerTubeCalls.js';
  import qrcode from 'qrcode-npm';
-@@ -152,6 +153,39 @@ export function patchResolveCommand() {
+@@ -152,6 +154,39 @@ export function patchResolveCommand() {
                              ])
                          );
                      }
@@ -458,7 +579,7 @@ index 3d2d10d..ddd9818 100644
                  } else if (cmd?.watchEndpoint?.videoId) {
                      window.isPipPlaying = false;
                      const ytlrPlayerContainer = document.querySelector('ytlr-player-container');
-@@ -195,8 +229,99 @@ export function patchResolveCommand() {
+@@ -195,8 +230,102 @@ export function patchResolveCommand() {
      }
  }
  
@@ -543,6 +664,9 @@ index 3d2d10d..ddd9818 100644
 +        case 'TT_AUDIO_SETTINGS':
 +            openSubmenu('audio');
 +            break;
++        case 'TT_LOOP_TOGGLE':
++            toggleLoop();
++            break;
 +        case 'TT_QUALITY_SETTINGS':
 +            openSubmenu('quality');
 +            break;
@@ -559,20 +683,21 @@ index 3d2d10d..ddd9818 100644
              modernUI(true, parameters);
              break;
 diff --git a/mods/translations/resources/en.json b/mods/translations/resources/en.json
-index 741901a..25e246a 100644
+index 741901a..0dd781a 100644
 --- a/mods/translations/resources/en.json
 +++ b/mods/translations/resources/en.json
-@@ -87,6 +87,9 @@
+@@ -87,6 +87,10 @@
                              "showSuperThxBtn": "Show Super Thanks Button",
                              "showAIAskBtn": "Show Ask Button",
                              "showSpeedCtrlBtn": "Show Speed Controls Button",
 +                            "showScreenOffBtn": "Show Turn Off Screen Button",
 +                            "showAudioBtn": "Show Audio Button",
 +                            "showQualityBtn": "Show Quality Button",
++                            "showLoopBtn": "Show Repeat Button",
                              "addMPBtn": "Show Mini Player Button",
                              "swapMPWithPIP": "Swap Mini Player Button with PiP Button"
                          }
-@@ -110,7 +113,10 @@
+@@ -110,7 +114,10 @@
                      },
                      "codecAny": "Any",
                      "qualityAuto": "Auto",
@@ -584,7 +709,7 @@ index 741901a..25e246a 100644
                  }
              },
              "time": {
-@@ -295,6 +301,20 @@
+@@ -295,6 +302,28 @@
              "qrCodeScanMessage": "Scan the QR code below to share this video."
          },
          "screenOff": "Turn off screen",
@@ -598,6 +723,14 @@ index 741901a..25e246a 100644
 +            "title": "Quality",
 +            "unavailable": "Quality settings are not available for this video."
 +        },
++        "loop": {
++            "title": "Repeat",
++            "buttonOff": "Repeat: off",
++            "buttonOn": "Repeat: on",
++            "on": "Repeat is on. The video will start again from the beginning.",
++            "off": "Repeat is off.",
++            "failed": "Could not go back to the beginning of the video."
++        },
 +        "submenu": {
 +            "notFound": "Item not found in the settings menu.",
 +            "openOnce": "Open the settings menu (gear) once, then try again."
@@ -605,7 +738,7 @@ index 741901a..25e246a 100644
          "chapters": {
              "title": "Chapters",
              "enterNudge": "To view chapters, press the up arrow button",
-@@ -328,5 +348,38 @@
+@@ -328,5 +357,38 @@
              "title": "Sidebar Contents Updated",
              "subtitle": "The sidebar contents have been updated."
          }
@@ -647,7 +780,7 @@ index 741901a..25e246a 100644
 +}
 \ No newline at end of file
 diff --git a/mods/translations/resources/pl.json b/mods/translations/resources/pl.json
-index 09b760a..9c04b3d 100644
+index 09b760a..e270ee9 100644
 --- a/mods/translations/resources/pl.json
 +++ b/mods/translations/resources/pl.json
 @@ -69,7 +69,7 @@
@@ -659,17 +792,18 @@ index 09b760a..9c04b3d 100644
                  }
              },
              "videoPlayer": {
-@@ -84,6 +84,9 @@
+@@ -84,6 +84,10 @@
                              "showSuperThxBtn": "Pokaż przycisk Super Podziękowania",
                              "showAIAskBtn": "Pokaż przycisk Zapytaj",
                              "showSpeedCtrlBtn": "Pokaż przycisk kontroli prędkości",
 +                            "showScreenOffBtn": "Pokaż przycisk wyłączania ekranu",
 +                            "showAudioBtn": "Pokaż przycisk dźwięku",
 +                            "showQualityBtn": "Pokaż przycisk jakości",
++                            "showLoopBtn": "Pokaż przycisk powtarzania",
                              "addMPBtn": "Pokaż przycisk miniodtwarzacza",
                              "swapMPWithPIP": "Zamień miniodtwarzacz na PiP"
                          }
-@@ -107,7 +110,10 @@
+@@ -107,7 +111,10 @@
                      },
                      "codecAny": "Dowolny",
                      "qualityAuto": "Automatyczna",
@@ -681,7 +815,7 @@ index 09b760a..9c04b3d 100644
                  }
              },
              "time": {
-@@ -178,24 +184,24 @@
+@@ -178,24 +185,24 @@
                              "enableClock": "Włącz zegar",
                              "isClock12HourFormat": "Format 12-godzinny",
                              "clockShowSeconds": "Pokaż sekundy",
@@ -717,7 +851,7 @@ index 09b760a..9c04b3d 100644
                      }
                  }
              },
-@@ -225,8 +231,8 @@
+@@ -225,8 +232,8 @@
                      "subtitle": "Używasz już najnowszej wersji ({{version}}) TizenTube Cobalt."
                  },
                  "checkFailed": {
@@ -728,7 +862,7 @@ index 09b760a..9c04b3d 100644
                  },
                  "downloading": {
                      "title": "Aktualizacja TizenTube",
-@@ -259,8 +265,8 @@
+@@ -259,8 +266,8 @@
      "sponsorblock": {
          "segments": {
              "sponsor": "segment sponsorowany",
@@ -739,7 +873,7 @@ index 09b760a..9c04b3d 100644
              "interaction": "przypomnienie o interakcji",
              "selfpromo": "autopromocja",
              "preview": "podsumowanie lub zapowiedź",
-@@ -287,46 +293,93 @@
+@@ -287,46 +294,101 @@
          "next": "Następny",
          "withTizenTube": "Za pomocą TizenTube",
          "share": {
@@ -760,6 +894,14 @@ index 09b760a..9c04b3d 100644
 +        "qualitySettings": {
 +            "title": "Jakość",
 +            "unavailable": "Ustawienia jakości są niedostępne dla tego filmu."
++        },
++        "loop": {
++            "title": "Powtarzaj",
++            "buttonOff": "Powtarzaj: wyłączone",
++            "buttonOn": "Powtarzaj: włączone",
++            "on": "Powtarzanie włączone. Film zacznie się od początku.",
++            "off": "Powtarzanie wyłączone.",
++            "failed": "Nie udało się wrócić na początek filmu."
 +        },
 +        "submenu": {
 +            "notFound": "Nie znaleziono tej pozycji w menu ustawień.",
@@ -859,10 +1001,18 @@ index 09b760a..9c04b3d 100644
  }
 \ No newline at end of file
 diff --git a/mods/ui/customUI.js b/mods/ui/customUI.js
-index baddfc9..e2863b9 100644
+index baddfc9..ee7a025 100644
 --- a/mods/ui/customUI.js
 +++ b/mods/ui/customUI.js
-@@ -67,15 +67,27 @@ function applyPatches() {
+@@ -3,6 +3,7 @@
+ import { extractAssignedFunctions } from "../utils/ASTParser.js";
+ import { configRead } from "../config.js";
+ import { ButtonRenderer } from "./ytUI.js";
++import { isLoopOn } from "../features/loopVideo.js";
+ import { t } from 'i18next';
+ 
+ function applyPatches() {
+@@ -67,15 +68,27 @@ function applyPatches() {
  
          if (!settingActionGroup) return inst;
  
@@ -898,7 +1048,7 @@ index baddfc9..e2863b9 100644
  
          const previousButtonName = functions.find(func => {
              if (func.rhs.includes('skipNextButton')) {
-@@ -99,10 +111,14 @@ function applyPatches() {
+@@ -99,10 +112,14 @@ function applyPatches() {
  
          const engagementActionButton = functions.find(func => func.rhs.includes('props.data.engagementActions')).left.split('.')[1];
  
@@ -914,7 +1064,7 @@ index baddfc9..e2863b9 100644
                  res.find(item => item.type === 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED') || res.push({
                      type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED',
                      button: {
-@@ -123,6 +139,82 @@ function applyPatches() {
+@@ -123,6 +140,112 @@ function applyPatches() {
              }
          }
  
@@ -994,10 +1144,40 @@ index baddfc9..e2863b9 100644
 +            }
 +        }
 +
++        // Przycisk "Powtarzaj" na pasku odtwarzacza (wlasna petla z features/loopVideo.js).
++        // Ikona pokazuje stan: zaznaczone pole = powtarzanie wlaczone.
++        if (engagementActionButton) {
++            const origEngagementActionButtonLoop = inst[engagementActionButton];
++            inst[engagementActionButton] = function () {
++                const res = origEngagementActionButtonLoop.apply(this, arguments);
++                if (!Array.isArray(res) || !configRead('enableLoopButton')) return res;
++                const loopOn = isLoopOn();
++                const loopButton = {
++                    type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_LOOP',
++                    button: {
++                        buttonRenderer: ButtonRenderer(
++                            false,
++                            t(loopOn ? 'player.loop.buttonOn' : 'player.loop.buttonOff'),
++                            loopOn ? 'CHECK_BOX' : 'CHECK_BOX_OUTLINE_BLANK',
++                            {
++                                customAction: {
++                                    action: 'TT_LOOP_TOGGLE'
++                                }
++                            }
++                        )
++                    }
++                };
++                const idx = res.findIndex(item => item.type === 'TRANSPORT_CONTROLS_BUTTON_TYPE_TT_LOOP');
++                if (idx === -1) res.push(loopButton);
++                else res[idx] = loopButton;
++                return res;
++            }
++        }
++
          if (!configRead('enableSuperThanksButton')) {
              const origEngagementActionButton = inst[engagementActionButton];
              inst[engagementActionButton] = function () {
-@@ -183,8 +275,22 @@ function applyPatches() {
+@@ -183,8 +306,22 @@ function applyPatches() {
  }
  
  
@@ -1024,7 +1204,7 @@ index baddfc9..e2863b9 100644
  }
 \ No newline at end of file
 diff --git a/mods/ui/settings.js b/mods/ui/settings.js
-index 34c07a4..965867c 100644
+index 34c07a4..4500742 100644
 --- a/mods/ui/settings.js
 +++ b/mods/ui/settings.js
 @@ -1,4 +1,5 @@
@@ -1033,7 +1213,7 @@ index 34c07a4..965867c 100644
  import { showModal, buttonItem, overlayPanelItemListRenderer, scrollPaneRenderer, overlayMessageRenderer, QrCodeRenderer } from './ytUI.js';
  import qrcode from 'qrcode-npm';
  import { t } from 'i18next';
-@@ -367,6 +368,21 @@ export default function modernUI(update, parameters) {
+@@ -367,6 +368,26 @@ export default function modernUI(update, parameters) {
                              icon: 'SLOW_MOTION_VIDEO',
                              value: 'enableSpeedControlsButton'
                          },
@@ -1052,10 +1232,15 @@ index 34c07a4..965867c 100644
 +                            icon: 'VIDEO_QUALITY',
 +                            value: 'enableQualityButton'
 +                        },
++                        {
++                            name: t('settings.options.videoPlayer.options.patching.options.showLoopBtn'),
++                            icon: 'CHECK_BOX',
++                            value: 'enableLoopButton'
++                        },
                          {
                              name: t('settings.options.videoPlayer.options.patching.options.addMPBtn'),
                              icon: 'CLEAR_COOKIES',
-@@ -420,6 +436,21 @@ export default function modernUI(update, parameters) {
+@@ -420,6 +441,21 @@ export default function modernUI(update, parameters) {
                      icon: 'VISIBILITY_OFF',
                      value: 'hideRelatedVideosPlayer'
                  },
@@ -1077,7 +1262,7 @@ index 34c07a4..965867c 100644
                  {
                      name: t('settings.options.videoPlayer.options.preferredVideoCodec.title'),
                      icon: 'VIDEO_QUALITY',
-@@ -766,7 +797,7 @@ export default function modernUI(update, parameters) {
+@@ -766,7 +802,7 @@ export default function modernUI(update, parameters) {
                  }
              ]
          },
@@ -1086,7 +1271,7 @@ index 34c07a4..965867c 100644
              {
                  name: t('settings.options.updater.title'),
                  icon: 'SYSTEM_UPDATE',
-@@ -794,7 +825,34 @@ export default function modernUI(update, parameters) {
+@@ -794,7 +830,34 @@ export default function modernUI(update, parameters) {
                          value: 'enableUpdater'
                      }
                  ]
@@ -1154,16 +1339,17 @@ index 52f7547..b9286a0 100644
          if (child.tagName.toLowerCase() === 'script' || child.tagName.toLowerCase() === 'svg') continue;
  
 diff --git a/mods/userScript.js b/mods/userScript.js
-index f8a9c6e..6ef9659 100644
+index f8a9c6e..54a5e80 100644
 --- a/mods/userScript.js
 +++ b/mods/userScript.js
-@@ -18,6 +18,9 @@ import "./ui/disableWhosWatching.js";
+@@ -18,6 +18,10 @@ import "./ui/disableWhosWatching.js";
  import "./features/moreSubtitles.js";
  import "./features/captionStylePersistence.js";
  import "./features/updater.js";
 +import "./features/localUpdateNotice.js";
 +import "./features/autoPlayAfterSeek.js";
 +import "./features/pauseOnFirstOk.js";
++import "./features/loopVideo.js";
  import "./features/pictureInPicture.js";
  import "./features/preferredVideoQuality.js";
  import "./features/videoQueuing.js";

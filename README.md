@@ -1,6 +1,6 @@
 # tizentv
 
-Moja wersja **TizenTube** (YouTube bez reklam na telewizorze) z dodatkami: przyciski Wyłącz ekran, Dźwięk i Jakość na pasku odtwarzacza, odtwarzanie po przewinięciu, pauza jednym kliknięciem OK oraz głośność i przewijanie, które nie włączają wyłączonego ekranu.
+Moja wersja **TizenTube** (YouTube bez reklam na telewizorze) z dodatkami: przyciski Wyłącz ekran, Dźwięk, Jakość i Powtarzaj na pasku odtwarzacza, odtwarzanie po przewinięciu, pauza jednym kliknięciem OK oraz głośność i przewijanie, które nie włączają wyłączonego ekranu.
 
 ## Instrukcje instalacji
 
