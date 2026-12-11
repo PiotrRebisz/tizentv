@@ -1478,7 +1478,7 @@ index 09b760a..4422a6d 100644
  }
 \ No newline at end of file
 diff --git a/mods/ui/customUI.js b/mods/ui/customUI.js
-index baddfc9..a7bc8eb 100644
+index baddfc9..228c239 100644
 --- a/mods/ui/customUI.js
 +++ b/mods/ui/customUI.js
 @@ -2,22 +2,59 @@
@@ -1491,6 +1491,12 @@ index baddfc9..a7bc8eb 100644
 +import { repeatLabel, repeatIcon, rememberBar, getRepeatMode } from "../features/loopVideo.js";
  import { t } from 'i18next';
  
+-function applyPatches() {
+-    if (!window._yttv) return setTimeout(applyPatches, 250);
+-    if (!document.querySelector('video')) return setTimeout(applyPatches, 250);
+-    const methods = Object.keys(window._yttv).filter(key => {
+-        return typeof window._yttv[key] === 'function' && window._yttv[key].toString().includes('TRANSPORT_CONTROLS_BUTTON_TYPE_FEATURED_ACTION');
+-    });
 +// Kciuk w gore / w dol: po typie przycisku albo po tresci (renderer lub ikona kciuka).
 +export function isLikeItem(item) {
 +    if (!item || typeof item !== 'object') return false;
@@ -1502,11 +1508,14 @@ index baddfc9..a7bc8eb 100644
 +    if (/"(likeButtonRenderer|dislikeButtonRenderer|likeButtonViewModel|dislikeButtonViewModel|segmentedLikeDislikeButtonViewModel|segmentedLikeDislikeButtonRenderer)"/.test(s)) return true;
 +    return /"iconType":"(LIKE|DISLIKE|THUMB_UP|THUMB_DOWN)[A-Z_]*"/.test(s);
 +}
-+
+ 
+-    if (methods.length === 0) {
+-        setTimeout(applyPatches, 250);
+-        return;
 +// Diagnostyka paska (komunikat, gdy pasek jest widoczny, a nasze zmiany sie nie nalozyly).
 +const barDiag = window.__ttBarDiag = {
 +    featured: [], engagement: [], patched: [], constructed: 0, settingCalls: 0, engagementCalls: 0,
-+    lookups: '', errors: []
++    lookups: '', errors: [], setterOn: [], setterHits: 0
 +};
 +const checkedFns = {};
 +
@@ -1528,35 +1537,83 @@ index baddfc9..a7bc8eb 100644
 +        if (hasFeatured || hasEngagement) {
 +            try { patchClass(key); } catch (e) { barDiag.errors.push(key + ': ' + (e && e.message)); }
 +        }
-+    }
-+}
-+
- function applyPatches() {
-     if (!window._yttv) return setTimeout(applyPatches, 250);
--    if (!document.querySelector('video')) return setTimeout(applyPatches, 250);
--    const methods = Object.keys(window._yttv).filter(key => {
--        return typeof window._yttv[key] === 'function' && window._yttv[key].toString().includes('TRANSPORT_CONTROLS_BUTTON_TYPE_FEATURED_ACTION');
--    });
--
--    if (methods.length === 0) {
--        setTimeout(applyPatches, 250);
--        return;
--    }
-+    scanAndPatch();
-+    setInterval(scanAndPatch, 2000);
+     }
 +}
  
 -    const origMethod = window._yttv[methods[0]];
++function applyPatches() {
++    if (!window._yttv) return setTimeout(applyPatches, 250);
++    scanAndPatch();
++    setInterval(scanAndPatch, 2000);
++}
++
 +function patchClass(classKey) {
 +    const origMethod = window._yttv[classKey];
  
      function YtlrPlayerActionsContainer() {
          const args = Array.prototype.slice.call(arguments);
-@@ -43,7 +80,13 @@ function applyPatches() {
+@@ -43,7 +80,70 @@ function applyPatches() {
              inst = this;
          }
  
 +        barDiag.constructed++;
++        if (!inst.__ttPatched) patchInstance(inst, origMethod, classKey);
++        return inst;
++    }
++
++    if (configRead('enablePatchingVideoPlayer')) {
++        YtlrPlayerActionsContainer.prototype = origMethod.prototype;
++        YtlrPlayerActionsContainer.__ttWrapped = true;
++        window._yttv[classKey] = YtlrPlayerActionsContainer;
++        if (barDiag.patched.indexOf(classKey) === -1) barDiag.patched.push(classKey);
++        installNameSetter(origMethod, classKey);
++    }
++}
++
++// Nowszy YouTube (Google TV, 12.2026) tworzy pasek przez wlasne odwolanie do klasy, z pominieciem
++// podmiany w _yttv (diagnostyka: obiekty 0). Dlatego przechwytujemy tez przypisanie this.X = function
++// w konstruktorze: setter na prototypie dla ostatniej (w kolejnosci kodu) potrzebnej funkcji paska
++// zapisuje ja w obiekcie i od razu nakłada nasze zmiany na caly obiekt.
++function installNameSetter(origMethod, classKey) {
++    const proto = origMethod.prototype;
++    if (!proto || Object.prototype.hasOwnProperty.call(proto, '__ttSetter')) return;
++    let functions;
++    try {
++        functions = extractAssignedFunctions(origMethod.toString());
++    } catch (e) {
++        barDiag.errors.push(classKey + ' setter: ' + (e && e.message));
++        return;
++    }
++    const needed = ['TRANSPORT_CONTROLS_BUTTON_TYPE_PLAYBACK_SETTINGS', 'props.data.engagementActions', 'skipNextButton', 'skipPreviousButton'];
++    let lastName = null;
++    for (const f of functions) {
++        if (!f.left || f.left.indexOf('.') === -1) continue;
++        if (needed.some(n => f.rhs.indexOf(n) !== -1)) lastName = f.left.split('.')[1];
++    }
++    if (!lastName) {
++        barDiag.errors.push(classKey + ': brak funkcji do przechwycenia');
++        return;
++    }
++    if (Object.prototype.hasOwnProperty.call(proto, lastName)) return;
++    try {
++        Object.defineProperty(proto, lastName, {
++            configurable: true,
++            get: function () { return undefined; },
++            set: function (fn) {
++                Object.defineProperty(this, lastName, { value: fn, writable: true, configurable: true, enumerable: true });
++                barDiag.setterHits++;
++                if (!this.__ttPatched) patchInstance(this, origMethod, classKey);
++            }
++        });
++        Object.defineProperty(proto, '__ttSetter', { value: true, configurable: true });
++        barDiag.setterOn.push(classKey + '.' + lastName);
++    } catch (e) {
++        barDiag.errors.push(classKey + ' setter: ' + (e && e.message));
++    }
++}
++
++function patchInstance(inst, origMethod, classKey) {
++        try { Object.defineProperty(inst, '__ttPatched', { value: true, configurable: true }); } catch (e) { inst.__ttPatched = true; }
 +        try {
          const functions = extractAssignedFunctions(origMethod.toString());
 +        const findName = (pred) => {
@@ -1566,7 +1623,7 @@ index baddfc9..a7bc8eb 100644
  
          const pipCommand = {
              "type": "TRANSPORT_CONTROLS_BUTTON_TYPE_PIP",
-@@ -61,23 +104,34 @@ function applyPatches() {
+@@ -61,23 +161,34 @@ function applyPatches() {
              }
          }
  
@@ -1613,7 +1670,7 @@ index baddfc9..a7bc8eb 100644
              if (func.rhs.includes('skipNextButton')) {
                  const skipNextButtonIndex = func.rhs.indexOf('skipNextButton');
                  const skipPreviousButtonIndex = func.rhs.indexOf('skipPreviousButton');
-@@ -85,9 +139,9 @@ function applyPatches() {
+@@ -85,9 +196,9 @@ function applyPatches() {
                      return true;
                  }
              }
@@ -1625,7 +1682,7 @@ index baddfc9..a7bc8eb 100644
              if (func.rhs.includes('skipPreviousButton')) {
                  const skipNextButtonIndex = func.rhs.indexOf('skipNextButton');
                  const skipPreviousButtonIndex = func.rhs.indexOf('skipPreviousButton');
-@@ -95,14 +149,21 @@ function applyPatches() {
+@@ -95,14 +206,21 @@ function applyPatches() {
                      return true;
                  }
              }
@@ -1650,7 +1707,7 @@ index baddfc9..a7bc8eb 100644
                  res.find(item => item.type === 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED') || res.push({
                      type: 'TRANSPORT_CONTROLS_BUTTON_TYPE_SPEED',
                      button: {
-@@ -123,20 +184,150 @@ function applyPatches() {
+@@ -123,20 +241,150 @@ function applyPatches() {
              }
          }
  
@@ -1803,24 +1860,21 @@ index baddfc9..a7bc8eb 100644
                  const superThanksFiltered = res.filter(item => item.type !== 'TRANSPORT_CONTROLS_BUTTON_TYPE_YOUCHAT_BUTTON');
                  const shoppingFiltered = superThanksFiltered.filter(item => item.type !== 'TRANSPORT_CONTROLS_BUTTON_TYPE_YOUCHAT_BUTTON');
                  return shoppingFiltered;
-@@ -172,19 +363,57 @@ function applyPatches() {
+@@ -172,19 +420,49 @@ function applyPatches() {
              }
  
          }
+-
 +        } catch (e) {
 +            if (barDiag.errors.length < 5) barDiag.errors.push(classKey + ': ' + (e && e.message));
 +        }
- 
          return inst;
-     }
- 
-     if (configRead('enablePatchingVideoPlayer')) {
-         YtlrPlayerActionsContainer.prototype = origMethod.prototype;
+-    }
+-
+-    if (configRead('enablePatchingVideoPlayer')) {
+-        YtlrPlayerActionsContainer.prototype = origMethod.prototype;
 -        window._yttv[methods[0]] = YtlrPlayerActionsContainer;
-+        YtlrPlayerActionsContainer.__ttWrapped = true;
-+        window._yttv[classKey] = YtlrPlayerActionsContainer;
-+        if (barDiag.patched.indexOf(classKey) === -1) barDiag.patched.push(classKey);
-     }
+-    }
  }
  
 +// Komunikat diagnostyczny: pasek odtwarzacza widoczny przez 3 s, a nasze zmiany nie zostaly wywolane.
@@ -1837,6 +1891,7 @@ index baddfc9..a7bc8eb 100644
 +        showToast('Pasek TizenTube (diagnostyka)',
 +            'FEATURED: ' + list(barDiag.featured) + ' | engagement: ' + list(barDiag.engagement) +
 +            ' | łatka: ' + list(barDiag.patched) + ' | obiekty: ' + barDiag.constructed +
++            ' | przechwyt: ' + list(barDiag.setterOn) + ' x' + barDiag.setterHits +
 +            ' | wywołania: ust ' + barDiag.settingCalls + ', akcje ' + barDiag.engagementCalls +
 +            ' | ' + (barDiag.lookups || 'brak wyszukań') + ' | błędy: ' + list(barDiag.errors));
 +    } catch (e) { }
